@@ -102,6 +102,7 @@ def open_lerobot_dataset_for_episode(src_root: Path, episode_index: int):
 
 @dataclass(frozen=True)
 class SelectedEpisode:
+	dataset_name: str
 	orig_chunk: str
 	orig_episode: int
 	primitive_sequence: Tuple[int, ...]
@@ -161,25 +162,62 @@ def iter_jsonl(path: Path) -> Iterable[dict]:
 				raise RuntimeError(f"Invalid jsonl at line {i} in {path}: {e}") from e
 
 
-def load_selected(selected_jsonl: Path) -> List[SelectedEpisode]:
+def load_selected(selected_jsonl: Path, default_dataset_name: str | None = None) -> List[SelectedEpisode]:
 	selected: List[SelectedEpisode] = []
 	seen = set()
 	for i, row in enumerate(iter_jsonl(selected_jsonl), start=1):
 		if "chunk" not in row or "episode" not in row:
 			raise RuntimeError(f"Missing chunk/episode fields at line {i}")
+		dataset_name = row.get("dataset_name")
+		if dataset_name is None:
+			if default_dataset_name is None:
+				raise RuntimeError(
+					f"Missing dataset_name at line {i}; please provide --default-dataset-name for legacy selection files"
+				)
+			dataset_name = default_dataset_name
 		chunk = str(row["chunk"])
 		episode = int(row["episode"])
 		seq_raw = row.get("primitive_sequence", [])
 		seq = tuple(int(x) for x in seq_raw) if isinstance(seq_raw, list) else tuple()
-		key = (chunk, episode)
+		key = (str(dataset_name), chunk, episode)
 		if key in seen:
 			continue
 		seen.add(key)
-		selected.append(SelectedEpisode(orig_chunk=chunk, orig_episode=episode, primitive_sequence=seq))
+		selected.append(
+			SelectedEpisode(
+				dataset_name=str(dataset_name),
+				orig_chunk=chunk,
+				orig_episode=episode,
+				primitive_sequence=seq,
+			)
+		)
 
 	if not selected:
 		raise RuntimeError(f"No selected episodes found in {selected_jsonl}")
 	return selected
+
+
+def resolve_source_datasets(args: argparse.Namespace) -> Dict[str, Path]:
+	if args.src_datasets:
+		roots = [Path(p) for p in args.src_datasets]
+		if args.dataset_names and len(args.dataset_names) != len(roots):
+			raise RuntimeError("--dataset-names length must match --src-datasets")
+		mapping: Dict[str, Path] = {}
+		for i, root in enumerate(roots):
+			name = str(args.dataset_names[i]) if args.dataset_names else root.name
+			mapping[name] = root
+		return mapping
+
+	root = Path(args.src_dataset)
+	name = str(args.default_dataset_name) if args.default_dataset_name else root.name
+	return {name: root}
+
+
+def group_selected_by_dataset(selected: List[SelectedEpisode]) -> Dict[str, List[SelectedEpisode]]:
+	grouped: Dict[str, List[SelectedEpisode]] = {}
+	for s in selected:
+		grouped.setdefault(s.dataset_name, []).append(s)
+	return grouped
 
 
 def load_tasks(meta_dir: Path) -> Dict[int, str]:
@@ -637,58 +675,84 @@ def write_subset_meta(
 
 def main() -> None:
 	args = parse_args()
-	selected = load_selected(args.selected_jsonl)
+	source_datasets = resolve_source_datasets(args)
+	if len(source_datasets) > 1 and args.dst_root is None:
+		raise RuntimeError("For multi-dataset selection, please set --dst-root")
 
-	src_root = args.src_dataset
-	dst_root = args.dst_dataset
-	ensure_dir(dst_root)
-	ensure_dir(dst_root / "data")
-	ensure_dir(dst_root / "videos")
+	default_dataset_name = args.default_dataset_name
+	if default_dataset_name is None and len(source_datasets) == 1:
+		default_dataset_name = next(iter(source_datasets.keys()))
 
-	src_info = read_json(src_root / "meta" / "info.json")
-	if args.build_mode == "direct":
-		results, used_task_map, chunks_size = build_subset_dataset_direct(
-			selected=selected,
-			src_root=src_root,
-			dst_root=dst_root,
-			copy_stats=args.copy_stats,
-			copy_extra_meta_pkl=args.copy_extra_meta_pkl,
-			chunks_size_out=args.chunks_size,
-		)
-	else:
-		results, used_task_map, chunks_size = build_subset_dataset_lerobot(
-			selected=selected,
-			src_root=src_root,
-			dst_root=dst_root,
-			copy_stats=args.copy_stats,
-			copy_extra_meta_pkl=args.copy_extra_meta_pkl,
-			chunks_size_out=args.chunks_size,
+	selected = load_selected(args.selected_jsonl, default_dataset_name=default_dataset_name)
+	selected_by_dataset = group_selected_by_dataset(selected)
+
+	unknown = sorted(set(selected_by_dataset.keys()) - set(source_datasets.keys()))
+	if unknown:
+		raise RuntimeError(
+			"Found dataset_name in selected jsonl not present in source dataset mapping: "
+			+ ", ".join(unknown)
 		)
 
-	if args.build_mode == "direct":
-		write_subset_meta(
-			results=results,
-			used_task_map=used_task_map,
-			src_info=src_info,
-			chunks_size=chunks_size,
-			dst_meta=dst_root / "meta",
-		)
-	else:
-		# Keep lerobot-produced metadata intact; only append provenance mapping.
-		ensure_dir(dst_root / "meta")
-		write_selection_mapping(results, dst_root / "meta")
+	total_results = 0
+	for dataset_name in sorted(selected_by_dataset.keys()):
+		dataset_selected = selected_by_dataset[dataset_name]
+		src_root = source_datasets[dataset_name]
 
-	print(f"Done. Selected episodes: {len(results)}")
-	print(f"Output dataset: {dst_root}")
+		if args.dst_root is not None:
+			dst_root = args.dst_root / dataset_name
+		else:
+			dst_root = args.dst_dataset
+
+		ensure_dir(dst_root)
+		ensure_dir(dst_root / "data")
+		ensure_dir(dst_root / "videos")
+
+		src_info = read_json(src_root / "meta" / "info.json")
+		if args.build_mode == "direct":
+			results, used_task_map, chunks_size = build_subset_dataset_direct(
+				selected=dataset_selected,
+				src_root=src_root,
+				dst_root=dst_root,
+				copy_stats=args.copy_stats,
+				copy_extra_meta_pkl=args.copy_extra_meta_pkl,
+				chunks_size_out=args.chunks_size,
+			)
+		else:
+			results, used_task_map, chunks_size = build_subset_dataset_lerobot(
+				selected=dataset_selected,
+				src_root=src_root,
+				dst_root=dst_root,
+				copy_stats=args.copy_stats,
+				copy_extra_meta_pkl=args.copy_extra_meta_pkl,
+				chunks_size_out=args.chunks_size,
+			)
+
+		if args.build_mode == "direct":
+			write_subset_meta(
+				results=results,
+				used_task_map=used_task_map,
+				src_info=src_info,
+				chunks_size=chunks_size,
+				dst_meta=dst_root / "meta",
+			)
+		else:
+			# Keep lerobot-produced metadata intact; only append provenance mapping.
+			ensure_dir(dst_root / "meta")
+			write_selection_mapping(results, dst_root / "meta")
+
+		total_results += len(results)
+		print(f"Done. dataset={dataset_name}, selected={len(results)}, output={dst_root}")
+
+	print(f"Done. Selected episodes total: {total_results}")
 	print(f"Build mode: {args.build_mode}")
 	if args.build_mode == "direct":
-		print(f"  - data/: copied parquet episodes with original indices")
-		print(f"  - videos/: copied matching episode mp4 files with original episode names")
-		print(f"  - meta/info.json, episodes.jsonl, tasks.jsonl, modality.json")
+		print("  - data/: copied parquet episodes with original indices")
+		print("  - videos/: copied matching episode mp4 files with original episode names")
+		print("  - meta/info.json, episodes.jsonl, tasks.jsonl, modality.json")
 		print("  - meta/stats.json and meta/stats_gr00t.json are NOT copied (recommended for subset)")
 	else:
-		print(f"  - data/videos/meta: written via lerobot dataset writer")
-		print(f"  - meta/selection_mapping.jsonl: added provenance mapping")
+		print("  - data/videos/meta: written via lerobot dataset writer")
+		print("  - meta/selection_mapping.jsonl: added provenance mapping")
 	if args.copy_stats and args.build_mode != "direct":
 		print("  - meta/stats.json and meta/stats_gr00t.json copied from source (not recomputed)")
 	if args.copy_extra_meta_pkl:
@@ -714,13 +778,39 @@ def parse_args() -> argparse.Namespace:
 		"--src-dataset",
 		type=Path,
 		default=Path("/mnt/project_ai4edu/share/datasets/OpenX-LeRobot/bridge_orig_lerobot"),
-		help="Source LeRobot dataset root",
+		help="Single source LeRobot dataset root (legacy single-dataset mode)",
+	)
+	p.add_argument(
+		"--src-datasets",
+		type=Path,
+		nargs="+",
+		default=None,
+		help="Multiple source LeRobot dataset roots; when set, each selected line uses dataset_name to route source",
+	)
+	p.add_argument(
+		"--dataset-names",
+		type=str,
+		nargs="+",
+		default=None,
+		help="Optional dataset names aligned with --src-datasets; default uses each root folder name",
+	)
+	p.add_argument(
+		"--default-dataset-name",
+		type=str,
+		default=None,
+		help="Fallback dataset_name for legacy selected jsonl without dataset_name",
 	)
 	p.add_argument(
 		"--dst-dataset",
 		type=Path,
 		default=Path("/mnt/project_ai4edu/share/datasets/OpenX-LeRobot-selected/bridge_orig_lerobot_select_26d5k_unsim"),
-		help="Destination LeRobot dataset root",
+		help="Destination LeRobot dataset root for single-dataset mode",
+	)
+	p.add_argument(
+		"--dst-root",
+		type=Path,
+		default=None,
+		help="Destination root for multi-dataset mode; outputs to <dst-root>/<dataset_name>",
 	)
 	p.add_argument(
 		"--chunks-size",

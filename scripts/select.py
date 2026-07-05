@@ -26,19 +26,19 @@ def list_worker_paths(input_dir: Path) -> List[Path]:
 
 
 def choose_order_array(group: zarr.Group, s: int, e: int) -> np.ndarray:
-	if "start_index" in group:
-		return np.asarray(group["start_index"][s:e], dtype=np.int64)
 	if "start_frame" in group:
 		return np.asarray(group["start_frame"][s:e], dtype=np.int64)
 	if "mid_frame" in group:
 		return np.asarray(group["mid_frame"][s:e], dtype=np.int64)
+	if "start_index" in group:
+		return np.asarray(group["start_index"][s:e], dtype=np.int64)
 	return np.arange(s, e, dtype=np.int64)
 
 
 def collect_episode_patterns(
 	worker_paths: List[Path],
 	batch_rows: int,
-) -> tuple[Dict[EpisodeKey, Pattern], Dict[Pattern, List[EpisodeKey]], Dict[EpisodeKey, tuple[str, int]]]:
+) -> tuple[Dict[EpisodeKey, Pattern], Dict[Pattern, List[EpisodeKey]], Dict[EpisodeKey, tuple[str, str, int]]]:
 	episode_events: Dict[EpisodeKey, List[Tuple[int, int]]] = defaultdict(list)
 	total_rows = 0
 	for p in worker_paths:
@@ -51,17 +51,22 @@ def collect_episode_patterns(
 	for p in worker_paths:
 		g = zarr.open_group(str(p), mode="r")
 		cluster_arr = g["cluster_id"]
+		dataset_arr = g.get("dataset_name")
 		chunk_arr = g["chunk"]
 		ep_arr = g["episode_index"]
 		n = int(cluster_arr.shape[0])
 		for s in range(0, n, batch_rows):
 			e = min(n, s + batch_rows)
 			clusters = np.asarray(cluster_arr[s:e], dtype=np.int64)
+			if dataset_arr is not None:
+				datasets = np.asarray(dataset_arr[s:e]).astype(str)
+			else:
+				datasets = np.full((e - s,), "__unknown__", dtype=object)
 			chunks = np.asarray(chunk_arr[s:e]).astype(str)
 			eps = np.asarray(ep_arr[s:e], dtype=np.int64)
 			orders = choose_order_array(g, s, e)
-			for c, ep, cid, od in zip(chunks.tolist(), eps.tolist(), clusters.tolist(), orders.tolist()):
-				ep_key = f"{c}|{ep}"
+			for d, c, ep, cid, od in zip(datasets.tolist(), chunks.tolist(), eps.tolist(), clusters.tolist(), orders.tolist()):
+				ep_key = f"{d}|{c}|{ep}"
 				episode_events[ep_key].append((int(od), int(cid)))
 			bar.update(e - s)
 	bar.close()
@@ -71,14 +76,14 @@ def collect_episode_patterns(
 
 	episode_to_pattern: Dict[EpisodeKey, Pattern] = {}
 	pattern_to_episodes: Dict[Pattern, List[EpisodeKey]] = defaultdict(list)
-	episode_meta: Dict[EpisodeKey, tuple[str, int]] = {}
+	episode_meta: Dict[EpisodeKey, tuple[str, str, int]] = {}
 	for ep_key, events in episode_events.items():
 		events.sort(key=lambda x: x[0])
 		seq = tuple(cid for _, cid in events)
 		if len(seq) == 0:
 			continue
-		chunk, ep = ep_key.split("|", 1)
-		episode_meta[ep_key] = (chunk, int(ep))
+		dataset_name, chunk, ep = ep_key.split("|", 2)
+		episode_meta[ep_key] = (dataset_name, chunk, int(ep))
 		episode_to_pattern[ep_key] = seq
 		pattern_to_episodes[seq].append(ep_key)
 
@@ -243,18 +248,23 @@ def collect_episode_vectors_for_keys(
 	bar = tqdm(total=total_rows, desc="Collect episode vectors")
 	for p in worker_paths:
 		g = zarr.open_group(str(p), mode="r")
+		dataset_arr = g.get("dataset_name")
 		chunk_arr = g["chunk"]
 		ep_arr = g["episode_index"]
 		emb_arr = g["emb"]
 		n = int(emb_arr.shape[0])
 		for s in range(0, n, batch_rows):
 			e = min(n, s + batch_rows)
+			if dataset_arr is not None:
+				datasets = np.asarray(dataset_arr[s:e]).astype(str)
+			else:
+				datasets = np.full((e - s,), "__unknown__", dtype=object)
 			chunks = np.asarray(chunk_arr[s:e]).astype(str)
 			eps = np.asarray(ep_arr[s:e], dtype=np.int64)
 			orders = choose_order_array(g, s, e)
 			embs = np.asarray(emb_arr[s:e], dtype=np.float32)
-			for c, ep, od, emb in zip(chunks.tolist(), eps.tolist(), orders.tolist(), embs):
-				ep_key = f"{c}|{ep}"
+			for d, c, ep, od, emb in zip(datasets.tolist(), chunks.tolist(), eps.tolist(), orders.tolist(), embs):
+				ep_key = f"{d}|{c}|{ep}"
 				if ep_key in target_episode_keys:
 					episode_segments[ep_key].append((int(od), emb.copy()))
 			bar.update(e - s)
@@ -371,16 +381,17 @@ def stage_b_select_unsim(
 
 def write_selected_jsonl(
 	selected_episode_keys: List[EpisodeKey],
-	episode_meta: Dict[EpisodeKey, tuple[str, int]],
+	episode_meta: Dict[EpisodeKey, tuple[str, str, int]],
 	episode_to_pattern: Dict[EpisodeKey, Pattern],
 	output_jsonl: Path,
 ) -> None:
 	output_jsonl.parent.mkdir(parents=True, exist_ok=True)
 	rows = []
 	for ep_key in selected_episode_keys:
-		chunk, episode = episode_meta[ep_key]
+		dataset_name, chunk, episode = episode_meta[ep_key]
 		rows.append(
 			{
+				"dataset_name": dataset_name,
 				"chunk": chunk,
 				"episode": int(episode),
 				"primitive_sequence": [int(x) for x in episode_to_pattern[ep_key]],
@@ -388,7 +399,7 @@ def write_selected_jsonl(
 		)
 
 	# Keep stable deterministic output order.
-	rows.sort(key=lambda x: (x["chunk"], x["episode"]))
+	rows.sort(key=lambda x: (x["dataset_name"], x["chunk"], x["episode"]))
 	with output_jsonl.open("w", encoding="utf-8") as f:
 		for r in rows:
 			f.write(json.dumps(r, ensure_ascii=False) + "\n")

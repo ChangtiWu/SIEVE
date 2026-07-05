@@ -93,7 +93,7 @@ def transform_worker(
 	output_worker_path.parent.mkdir(parents=True, exist_ok=True)
 	dst = zarr.open_group(str(output_worker_path), mode="w")
 
-	for name in ["key", "chunk", "episode_index", "start_frame", "mid_frame", "end_frame", "start_index"]:
+	for name in ["key", "dataset_name", "chunk", "episode_index", "start_frame", "mid_frame", "end_frame", "start_index"]:
 		if name in src:
 			copy_array_1d(src[name], dst, name, copy_batch_rows=transform_batch_rows)
 

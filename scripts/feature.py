@@ -22,6 +22,7 @@ from transformers import AutoModel, AutoVideoProcessor
 
 @dataclass(frozen=True)
 class SegmentTask:
+	dataset_name: str
 	chunk: str
 	episode_index: int
 	start_frame: int
@@ -31,7 +32,7 @@ class SegmentTask:
 
 	@property
 	def key(self) -> str:
-		return f"{self.chunk}|{self.episode_index}|{self.start_frame}"
+		return f"{self.dataset_name}|{self.chunk}|{self.episode_index}|{self.start_frame}"
 
 
 def ensure_output_dir(output_dir: Path) -> None:
@@ -154,34 +155,77 @@ def get_episode_total_frames(video_path: Path) -> int:
 	return count
 
 
-def load_segments(segments_jsonl: Path, data_root: Path, video_key: str) -> List[SegmentTask]:
-	starts_by_ep: Dict[Tuple[str, int], List[Tuple[int, int]]] = {}
+def _resolve_dataset_roots(
+	data_root: Path,
+	data_roots: List[Path] | None,
+	dataset_names: List[str] | None,
+) -> Dict[str, Path]:
+	roots = list(data_roots) if data_roots else [data_root]
+	if dataset_names is not None and len(dataset_names) != len(roots):
+		raise RuntimeError("--dataset-names length must match number of dataset roots")
+
+	resolved: Dict[str, Path] = {}
+	for i, root in enumerate(roots):
+		name = str(dataset_names[i]) if dataset_names is not None else root.name
+		resolved[name] = root
+	return resolved
+
+
+def load_segments(segments_jsonl: Path, dataset_roots: Dict[str, Path], video_key: str) -> List[SegmentTask]:
+	starts_by_ep: Dict[Tuple[str, str, int], List[Tuple[int, int, bool]]] = {}
 	with segments_jsonl.open("r", encoding="utf-8") as f:
 		for line in f:
 			line = line.strip()
 			if not line:
 				continue
 			rec = json.loads(line)
+			dataset_name = str(rec.get("dataset_name") or "")
+			if not dataset_name:
+				if len(dataset_roots) == 1:
+					dataset_name = next(iter(dataset_roots.keys()))
+				else:
+					raise RuntimeError("segments jsonl missing dataset_name for multi-dataset input")
+			if dataset_name not in dataset_roots:
+				raise RuntimeError(f"dataset_name '{dataset_name}' not found in provided dataset roots")
 			chunk = str(rec["chunk"])
 			episode_index = int(rec["episode_index"])
-			frame_index = int(rec["frame_index"])
+			has_explicit_frame_index = "frame_index" in rec
+			frame_index_raw = rec.get("frame_index", rec.get("index"))
+			if frame_index_raw is None:
+				raise RuntimeError(
+					"segments jsonl must contain frame_index or index for feature extraction "
+					f"(line={line[:120]})"
+				)
+			frame_index = int(frame_index_raw)
 			start_index = int(rec["index"])
-			starts_by_ep.setdefault((chunk, episode_index), []).append((frame_index, start_index))
+			starts_by_ep.setdefault((dataset_name, chunk, episode_index), []).append(
+				(frame_index, start_index, has_explicit_frame_index)
+			)
 
 	tasks: List[SegmentTask] = []
-	for (chunk, episode_index), starts in tqdm(sorted(starts_by_ep.items()), desc="Build segment tasks"):
-		starts = sorted(set(starts), key=lambda x: x[0])
+	for (dataset_name, chunk, episode_index), starts in tqdm(sorted(starts_by_ep.items()), desc="Build segment tasks"):
+		has_explicit_any = any(flag for _, _, flag in starts)
+		if has_explicit_any:
+			starts_norm = sorted({(fi, si) for fi, si, _ in starts}, key=lambda x: x[0])
+		else:
+			# For datasets without frame_index, `index` is often global across episodes.
+			# Convert to per-episode relative frame indices before building segments.
+			min_idx = min(si for _, si, _ in starts)
+			starts_norm = sorted({(si - min_idx, si) for _, si, _ in starts}, key=lambda x: x[0])
+
+		data_root = dataset_roots[dataset_name]
 		video_path = data_root / "videos" / chunk / video_key / f"episode_{episode_index:06d}.mp4"
 		total_frames = get_episode_total_frames(video_path)
 
-		for i, (start_frame, start_index) in enumerate(starts):
-			next_start = starts[i + 1][0] if i + 1 < len(starts) else total_frames
+		for i, (start_frame, start_index) in enumerate(starts_norm):
+			next_start = starts_norm[i + 1][0] if i + 1 < len(starts_norm) else total_frames
 			end_frame = min(total_frames - 1, next_start - 1)
 			if end_frame < start_frame:
 				continue
 			mid_frame = (start_frame + end_frame) // 2
 			tasks.append(
 				SegmentTask(
+					dataset_name=dataset_name,
 					chunk=chunk,
 					episode_index=episode_index,
 					start_frame=start_frame,
@@ -268,6 +312,7 @@ def worker_main(
 	batch_clips: List[np.ndarray] = []
 
 	arr_key = zg.get("key")
+	arr_dataset_name = zg.get("dataset_name")
 	arr_chunk = zg.get("chunk")
 	arr_episode_index = zg.get("episode_index")
 	arr_start_frame = zg.get("start_frame")
@@ -279,6 +324,7 @@ def worker_main(
 	def ensure_arrays(emb_dim: int) -> None:
 		nonlocal arr_key, arr_chunk, arr_episode_index, arr_start_frame
 		nonlocal arr_mid_frame, arr_end_frame, arr_start_index, arr_emb
+		nonlocal arr_dataset_name
 		if arr_emb is not None:
 			return
 		rows_chunk = max(1024, args.batch_size * 500) # chunk size for resizing arrays; larger means less frequent resizing but more memory usage
@@ -287,6 +333,13 @@ def worker_main(
 			shape=(0,),
 			chunks=(rows_chunk,),
 			dtype="<U256",
+			compressor=compressor,
+		)
+		arr_dataset_name = zg.create_dataset(
+			"dataset_name",
+			shape=(0,),
+			chunks=(rows_chunk,),
+			dtype="<U128",
 			compressor=compressor,
 		)
 		arr_chunk = zg.create_dataset(
@@ -349,6 +402,7 @@ def worker_main(
 		end = start + len(tasks_batch)
 
 		arr_key.resize(end)
+		arr_dataset_name.resize(end)
 		arr_chunk.resize(end)
 		arr_episode_index.resize(end)
 		arr_start_frame.resize(end)
@@ -358,6 +412,7 @@ def worker_main(
 		arr_emb.resize(end, emb_np.shape[1])
 
 		arr_key[start:end] = np.asarray([t.key for t in tasks_batch], dtype="<U256")
+		arr_dataset_name[start:end] = np.asarray([t.dataset_name for t in tasks_batch], dtype="<U128")
 		arr_chunk[start:end] = np.asarray([t.chunk for t in tasks_batch], dtype="<U128")
 		arr_episode_index[start:end] = np.asarray([t.episode_index for t in tasks_batch], dtype=np.int32)
 		arr_start_frame[start:end] = np.asarray([t.start_frame for t in tasks_batch], dtype=np.int32)
@@ -367,7 +422,7 @@ def worker_main(
 		arr_emb[start:end, :] = emb_np
 
 	def get_cap(t: SegmentTask) -> PyAVReader:
-		k = (t.chunk, t.episode_index)
+		k = (t.dataset_name, t.chunk, t.episode_index)
 		if k in cache_caps:
 			cache_caps.move_to_end(k)
 			return cache_caps[k]
@@ -376,7 +431,8 @@ def worker_main(
 			_, old_cap = cache_caps.popitem(last=False)
 			old_cap.close()
 
-		vpath = args.data_root / "videos" / t.chunk / args.video_key / f"episode_{t.episode_index:06d}.mp4"
+		dataset_roots = _resolve_dataset_roots(args.data_root, args.data_roots, args.dataset_names)
+		vpath = dataset_roots[t.dataset_name] / "videos" / t.chunk / args.video_key / f"episode_{t.episode_index:06d}.mp4"
 		cache_caps[k] = PyAVReader(vpath)
 		return cache_caps[k]
 
@@ -429,6 +485,20 @@ def parse_args() -> argparse.Namespace:
 	p = argparse.ArgumentParser(description="Extract V-JEPA2 features for segmented video clips.")
 	p.add_argument("--segments-jsonl", type=Path, default=Path("/mnt/project_eai/wct/RoboDataSelection/outputs/oxe_bridge_segments.jsonl"), help="Output jsonl from gripper_pose_seg.py")
 	p.add_argument("--data-root", type=Path, default=Path("/mnt/project_ai4edu/share/datasets/OpenX-LeRobot/bridge_orig_lerobot"), help="LeRobot dataset root")
+	p.add_argument(
+		"--data-roots",
+		type=Path,
+		nargs="+",
+		default=None,
+		help="Multiple LeRobot dataset roots; overrides --data-root when set",
+	)
+	p.add_argument(
+		"--dataset-names",
+		type=str,
+		nargs="+",
+		default=None,
+		help="Optional dataset names aligned with --data-roots; default uses each root folder name",
+	)
 	p.add_argument("--model-path", type=Path, default=Path("/mnt/project_ai4edu/share/models/vjepa2-vitg-fpc64-384"), help="Local V-JEPA2 HF checkpoint")
 	p.add_argument("--output-dir", type=Path, default=Path("/mnt/project_eai/wct/RoboDataSelection/outputs/oxe_bridge_segment_features_zarr"), help="Output directory for per-worker zarr stores")
 	p.add_argument("--video-key", type=str, default="observation.images.image_0", help="Video stream key")
@@ -442,8 +512,9 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
 	args = parse_args()
 	ensure_output_dir(args.output_dir)
+	dataset_roots = _resolve_dataset_roots(args.data_root, args.data_roots, args.dataset_names)
 
-	all_tasks = load_segments(args.segments_jsonl, args.data_root, args.video_key)
+	all_tasks = load_segments(args.segments_jsonl, dataset_roots, args.video_key)
 	done = load_done_keys(args.output_dir)
 	pending = [t for t in all_tasks if t.key not in done]
 

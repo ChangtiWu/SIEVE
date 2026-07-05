@@ -83,17 +83,19 @@ def collect_episode_ids(worker_paths: List[Path], batch_rows: int) -> List[str]:
 	episodes: set[str] = set()
 	for p in worker_paths:
 		g = zarr.open_group(str(p), mode="r")
-		if "chunk" not in g or "episode_index" not in g:
-			raise RuntimeError(f"Missing chunk/episode_index arrays in {p}")
+		if "dataset_name" not in g or "chunk" not in g or "episode_index" not in g:
+			raise RuntimeError(f"Missing dataset_name/chunk/episode_index arrays in {p}")
+		dataset_arr = g["dataset_name"]
 		chunk_arr = g["chunk"]
 		ep_arr = g["episode_index"]
 		n = int(ep_arr.shape[0])
 		for s in range(0, n, batch_rows):
 			e = min(n, s + batch_rows)
+			datasets = np.asarray(dataset_arr[s:e]).astype(str)
 			chunks = np.asarray(chunk_arr[s:e]).astype(str)
 			eps = np.asarray(ep_arr[s:e]).astype(np.int64)
-			for c, ep in zip(chunks.tolist(), eps.tolist()):
-				episodes.add(f"{c}|{ep}")
+			for d, c, ep in zip(datasets.tolist(), chunks.tolist(), eps.tolist()):
+				episodes.add(f"{d}|{c}|{ep}")
 	if not episodes:
 		raise RuntimeError("No episodes found in input data")
 	return sorted(episodes)
@@ -122,6 +124,7 @@ def sample_subset_by_episode(
 
 	for p in worker_paths:
 		g = zarr.open_group(str(p), mode="r")
+		dataset_arr = g["dataset_name"]
 		chunk_arr = g["chunk"]
 		ep_arr = g["episode_index"]
 		emb = g["emb"]
@@ -129,9 +132,13 @@ def sample_subset_by_episode(
 		for s in range(0, n, sample_batch_rows):
 			e = min(n, s + sample_batch_rows)
 			x = np.asarray(emb[s:e], dtype=np.float32)
+			datasets_batch = np.asarray(dataset_arr[s:e]).astype(str)
 			chunks_batch = np.asarray(chunk_arr[s:e]).astype(str)
 			eps_batch = np.asarray(ep_arr[s:e]).astype(np.int64)
-			keys_batch = np.asarray([f"{c}|{ep}" for c, ep in zip(chunks_batch.tolist(), eps_batch.tolist())], dtype=object)
+			keys_batch = np.asarray(
+				[f"{d}|{c}|{ep}" for d, c, ep in zip(datasets_batch.tolist(), chunks_batch.tolist(), eps_batch.tolist())],
+				dtype=object,
+			)
 			mask = np.asarray([k in selected_episode_keys for k in keys_batch.tolist()], dtype=bool)
 			if np.any(mask):
 				chunks.append(x[mask])
@@ -304,7 +311,7 @@ def write_clustered_workers(
 		src = zarr.open_group(str(src_path), mode="r")
 		dst = zarr.open_group(str(output_dir / src_path.name), mode="w")
 
-		for name in ["key", "chunk", "episode_index", "start_frame", "mid_frame", "end_frame", "start_index"]:
+		for name in ["key", "dataset_name", "chunk", "episode_index", "start_frame", "mid_frame", "end_frame", "start_index"]:
 			if name in src:
 				copy_1d_array(src[name], dst, name, batch_rows=batch_rows)
 

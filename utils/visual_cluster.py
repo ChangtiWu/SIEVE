@@ -26,12 +26,12 @@ def iter_ranges(n: int, batch_rows: int) -> Iterable[Tuple[int, int]]:
 
 
 def choose_order_array(group: zarr.Group, s: int, e: int) -> np.ndarray:
-	if "start_index" in group:
-		return np.asarray(group["start_index"][s:e], dtype=np.int64)
 	if "start_frame" in group:
 		return np.asarray(group["start_frame"][s:e], dtype=np.int64)
 	if "mid_frame" in group:
 		return np.asarray(group["mid_frame"][s:e], dtype=np.int64)
+	if "start_index" in group:
+		return np.asarray(group["start_index"][s:e], dtype=np.int64)
 	return np.arange(s, e, dtype=np.int64)
 
 
@@ -50,19 +50,26 @@ def collect_stats(worker_paths: List[Path], batch_rows: int):
 	for p in worker_paths:
 		g = zarr.open_group(str(p), mode="r")
 		cluster_arr = g["cluster_id"]
+		dataset_arr = g.get("dataset_name")
 		chunk_arr = g["chunk"]
 		ep_arr = g["episode_index"]
 		n = int(cluster_arr.shape[0])
 
 		for s, e in iter_ranges(n, batch_rows):
 			clusters = np.asarray(cluster_arr[s:e]).astype(np.int64)
+			if dataset_arr is not None:
+				datasets = np.asarray(dataset_arr[s:e]).astype(str)
+			else:
+				datasets = np.full((e - s,), "__unknown__", dtype=object)
 			chunks = np.asarray(chunk_arr[s:e]).astype(str)
 			eps = np.asarray(ep_arr[s:e]).astype(np.int64)
 			orders = choose_order_array(g, s, e)
 
 			cluster_counts.update(clusters.tolist())
-			for c, ep, cid, od in zip(chunks.tolist(), eps.tolist(), clusters.tolist(), orders.tolist()):
-				episode_key = f"{c}|{ep}"
+			for d, c, ep, cid, od in zip(
+				datasets.tolist(), chunks.tolist(), eps.tolist(), clusters.tolist(), orders.tolist()
+			):
+				episode_key = f"{d}|{c}|{ep}"
 				episode_to_clusters[episode_key].add(int(cid))
 				episode_to_cluster_seq[episode_key].append((int(od), int(cid)))
 
@@ -307,13 +314,13 @@ def parse_args() -> argparse.Namespace:
 	p.add_argument(
 		"--input-dir",
 		type=Path,
-		default=Path("/mnt/project_eai/wct/RoboDataSelection/outputs/oxe_bridge_segment_features_pca256_cluster"),
+		default=Path("/mnt/project_eai/wct/RoboDataSelection/outputs/robocasa_segment_features_pca256_cluster"),
 		help="Input directory containing clustered worker*.zarr",
 	)
 	p.add_argument(
 		"--output-dir",
 		type=Path,
-		default=Path("/mnt/project_eai/wct/RoboDataSelection/outputs/visual_cluster"),
+		default=Path("/mnt/project_eai/wct/RoboDataSelection/outputs/visual_cluster_robocasa"),
 		help="Directory to save visualization figures and summary",
 	)
 	p.add_argument("--batch-rows", type=int, default=16384, help="Rows per batch for reading zarr")
