@@ -3,7 +3,7 @@
 SIEVE: Structure-Aware Data Selection for Imitation Learning with VLA Models
 
 <p align="center">
-    <a href="https://arxiv.org/abs/2607.06442", target="_blank"><img src="https://img.shields.io/badge/arXiv-2509.24473-b31b1b.svg"></a>
+    <a href="https://arxiv.org/abs/2607.06442", target="_blank"><img src="https://img.shields.io/badge/arXiv-2607.06442-b31b1b.svg"></a>
 </p>
 
 ## Dependencies
